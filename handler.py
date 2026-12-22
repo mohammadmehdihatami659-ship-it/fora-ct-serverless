@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -91,7 +92,8 @@ def _build_semantic_cads_nifti_b64(work: Path) -> str | None:
         return arr if arr.shape == shape else None
 
     m551, m552, m553, m555 = _load(551), _load(552), _load(553), _load(555)
-    if m551 is None and m553 is None:
+    m556, m557, m558 = _load(556), _load(557), _load(558)
+    if all(m is None for m in (m551, m552, m553, m555, m556, m557, m558)):
         return None
 
     sem = np.zeros(shape, dtype=np.uint8)
@@ -99,13 +101,20 @@ def _build_semantic_cads_nifti_b64(work: Path) -> str | None:
         sem[m552 > 0] = 5
     if m555 is not None:
         sem[m555 > 0] = 5
+    if m556 is not None:
+        sem[m556 > 0] = 6
+    if m557 is not None:
+        sem[m557 > 0] = 6
+    if m558 is not None:
+        sem[m558 > 0] = 6
     if m551 is not None:
-        sem[np.isin(m551, [1, 2, 3, 4, 5, 6, 10, 11, 12])] = 3
+        sem[m551 > 0] = 3
         sem[np.isin(m551, [7, 8, 9])] = 2
         sem[np.isin(m551, [13, 14, 15, 16, 17])] = 1
     if m553 is not None:
         sem[np.isin(m553, [1, 2])] = 4
         sem[np.isin(m553, [3, 4, 5, 6, 7, 8])] = 2
+        sem[m553 == 9] = 6
 
     out_nii = nib.Nifti1Image(sem, ct_nii.affine)
     tmp_path = work / "cads_semantic.nii.gz"
@@ -129,8 +138,14 @@ def _to_web_pacs_findings(academic: dict[str, Any], raw_result: dict[str, Any]) 
         elif domain == "spine_bone":
             system = "Spine & Bones"
             pref_win = "bone"
+        elif domain == "head_neck":
+            system = "Head, Brain & Neck"
+            pref_win = "mediastinal"
+        elif domain in ("abdomen_liver", "abdomen_renal", "abdomen_pelvis"):
+            system = "Abdomen & Pelvis"
+            pref_win = "abdomen"
         else:
-            system = "Upper Abdomen"
+            system = "General / Other"
             pref_win = "mediastinal"
 
         status = str(cl.get("status", "Borderline"))
@@ -193,8 +208,10 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
     ensure_weights()
     inp = job.get("input") or {}
     zip_url = inp.get("dicom_zip_url")
-    study_id = str(inp.get("study_id") or job.get("id") or "pacs-ct-001")
-    study_type = int(inp.get("study_type", 0))
+    raw_study_id = str(inp.get("study_id") or job.get("id") or "medeep-ct-study")
+    study_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_study_id).strip("_.-")[:64] or "medeep-ct-study"
+    raw_st = inp.get("study_type")
+    study_type = int(raw_st) if raw_st is not None else None
     export_mask = bool(inp.get("export_cads_mask", True))
 
     if not zip_url:

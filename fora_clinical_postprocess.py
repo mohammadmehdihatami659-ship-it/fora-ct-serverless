@@ -25,28 +25,38 @@ from typing import Any
 DOMAIN_CONFIG: dict[str, dict[str, Any]] = {
     "cardiovascular": {
         "system": "Heart & Great Vessels",
-        "allowed_regions": ("heart", "mediastinum", "aorta_thoracic", "aorta_abdominal", "pulmonary_artery", "vessels"),
-        "preferred_series": "Series #8 MED (Soft-Tissue / Mediastinal Kernel)",
+        "allowed_regions": ("heart", "mediastinum", "aorta_thoracic", "aorta_abdominal", "pulmonary_artery", "pulmonary_arteries", "vessels"),
+        "preferred_series": "Soft-Tissue / Mediastinal Kernel",
     },
     "pulmonary": {
         "system": "Lungs, Airways & Pleura",
-        "allowed_regions": ("lungs", "lung_rul", "lung_rml", "lung_rll", "lung_lul", "lung_lll", "pleura", "trachea", "bronchi", "hila", "mediastinum"),
-        "preferred_series": "Series #7 INSPIRATION (Sharp Lung Kernel)",
+        "allowed_regions": ("lungs", "lung_rul", "lung_rml", "lung_rll", "lung_lul", "lung_lll", "pleura", "trachea", "airway", "bronchi", "hila", "mediastinum"),
+        "preferred_series": "Sharp Lung / High-Resolution Kernel",
+    },
+    "head_neck": {
+        "system": "Head, Brain & Neck",
+        "allowed_regions": ("intracranial", "skull", "orbit", "sinonasal", "temporal_bone", "oral_dental", "pharynx_larynx", "salivary", "thyroid", "neck", "neck_vessels"),
+        "preferred_series": "Brain / Head / Neck Soft-Tissue Series",
+    },
+    "abdomen_pelvis": {
+        "system": "Abdomen & Pelvis",
+        "allowed_regions": ("pelvis", "bladder", "prostate", "uterus", "adnexa", "bowel", "colon", "small_bowel", "peritoneum", "pancreas", "spleen", "stomach", "abdominal_vessels", "groin"),
+        "preferred_series": "Abdominal / Pelvic Soft-Tissue Kernel",
     },
     "abdomen_liver": {
         "system": "Upper Abdomen (Included Slices)",
         "allowed_regions": ("liver", "biliary", "gallbladder"),
-        "preferred_series": "Series #8 MED (Soft-Tissue Kernel)",
+        "preferred_series": "Soft-Tissue / Abdominal Kernel",
     },
     "abdomen_renal": {
         "system": "Upper Abdomen (Included Slices)",
-        "allowed_regions": ("kidneys", "kidney_l", "kidney_r", "adrenal"),
-        "preferred_series": "Series #8 MED (Soft-Tissue Kernel)",
+        "allowed_regions": ("kidneys", "ureters", "kidney_l", "kidney_r", "adrenal", "adrenals"),
+        "preferred_series": "Soft-Tissue / Abdominal Kernel",
     },
     "spine_bone": {
         "system": "Spine & Osseous Structures",
-        "allowed_regions": ("spine", "spine_thoracic", "spine_lumbosacral", "spine_cervical", "vertebrae", "bones", "ribs", "shoulder", "sternum"),
-        "preferred_series": "Series #7 INSPIRATION (Sharp Bone/Lung Kernel)",
+        "allowed_regions": ("spine", "spine_thoracic", "spine_lumbosacral", "spine_cervical", "vertebrae", "bones", "ribs", "shoulder", "sternum", "pelvic_bones_hips"),
+        "preferred_series": "Sharp Bone / High-Resolution Kernel",
     },
     "general": {
         "system": "Other / Unclassified",
@@ -181,15 +191,19 @@ def _classify_concept(name: str, regions: list[str] | None = None) -> tuple[str,
 
 def _infer_domain_from_regions(regions: list[str]) -> str:
     reg_set = {r.lower() for r in regions}
-    if reg_set & {"kidneys", "kidney_l", "kidney_r", "adrenal"}:
+    if reg_set & {"intracranial", "skull", "orbit", "sinonasal", "temporal_bone", "oral_dental", "pharynx_larynx", "salivary", "thyroid", "neck", "neck_vessels"}:
+        return "head_neck"
+    if reg_set & {"kidneys", "ureters", "kidney_l", "kidney_r", "adrenal", "adrenals"}:
         return "abdomen_renal"
     if reg_set & {"liver", "biliary", "gallbladder"}:
         return "abdomen_liver"
-    if reg_set & {"spine", "spine_thoracic", "spine_lumbosacral", "vertebrae", "bones", "ribs", "shoulder"}:
+    if reg_set & {"pelvis", "bladder", "prostate", "uterus", "adnexa", "bowel", "colon", "small_bowel", "peritoneum", "pancreas", "spleen", "stomach", "abdominal_vessels", "groin"}:
+        return "abdomen_pelvis"
+    if reg_set & {"spine", "spine_thoracic", "spine_lumbosacral", "spine_cervical", "vertebrae", "bones", "ribs", "shoulder", "pelvic_bones_hips"}:
         return "spine_bone"
-    if reg_set & {"heart", "aorta_thoracic", "aorta_abdominal", "pulmonary_artery"}:
+    if reg_set & {"heart", "aorta_thoracic", "aorta_abdominal", "pulmonary_artery", "pulmonary_arteries"}:
         return "cardiovascular"
-    if reg_set & {"lungs", "lung_rul", "lung_rml", "lung_rll", "lung_lul", "lung_lll", "pleura", "trachea", "hila"}:
+    if reg_set & {"lungs", "lung_rul", "lung_rml", "lung_rll", "lung_lul", "lung_lll", "pleura", "trachea", "airway", "hila"}:
         return "pulmonary"
     return "general"
 
@@ -580,7 +594,7 @@ def _build_rsna_narrative(
                 skipped_series.append(f"#{s['series_number']} ({s.get('status', 'skipped')})")
 
     technique = (
-        "Non-contrast CT chest processed with multi-window Hounsfield Unit extraction and CADS 167-structure "
+        "CT examination processed with multi-window Hounsfield Unit extraction and CADS 167-structure "
         "3D anatomical segmentation. "
         + (f"Included axial acquisitions: {'; '.join(included_series)}. " if included_series else "")
         + (f"Excluded non-volumetric/reformat series: {', '.join(skipped_series)}. " if skipped_series else "")
@@ -589,15 +603,17 @@ def _build_rsna_narrative(
 
     # Group clinical items by academic system
     by_system: dict[str, list[dict[str, Any]]] = {
+        "Head, Brain & Neck": [],
         "Heart & Great Vessels": [],
         "Lungs, Airways & Pleura": [],
+        "Abdomen & Pelvis": [],
         "Upper Abdomen (Included Slices)": [],
         "Spine & Osseous Structures": [],
+        "Other / Unclassified": [],
     }
     for item in clinical_items:
         sys_key = item["system"]
-        if sys_key in by_system:
-            by_system[sys_key].append(item)
+        by_system.setdefault(sys_key, []).append(item)
 
     findings_sections: dict[str, list[str]] = {}
 
@@ -669,6 +685,18 @@ def _build_rsna_narrative(
             f"(representative calibrated p={item['representative_prob']}%)."
         )
     findings_sections["Spine & Osseous Structures"] = bone_lines or ["No acute osseous lesion or significant degenerative abnormality identified."]
+
+    # 5. Additional Anatomical Regions (Head/Neck, Abdomen/Pelvis, General — emitted when findings exist)
+    for extra_sys in ("Head, Brain & Neck", "Abdomen & Pelvis", "Other / Unclassified"):
+        extra_items = by_system.get(extra_sys, [])
+        if extra_items:
+            lines: list[str] = []
+            for item in extra_items:
+                loc = _friendly_regions(item["regions"], limit=2)
+                size_part = f" measuring {item['caliper_mm']}" if item.get("caliper_mm") else ""
+                prob_part = f"representative calibrated p={item['representative_prob']}%" if item["representative_prob"] is not None else "secondary provenance focus"
+                lines.append(f"[{item['status']}] {item['title']}{size_part} in {loc} ({prob_part}).")
+            findings_sections[extra_sys] = lines
 
     # Prioritized IMPRESSION
     impressions: list[str] = []
