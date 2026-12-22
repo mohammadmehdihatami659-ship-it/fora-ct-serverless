@@ -8,12 +8,14 @@ into timings.json alongside result.json.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import shlex
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -79,10 +81,82 @@ def main() -> None:
         data = ct_inputs.prepare_input(args.study.resolve(), work)
         stages.append({"stage": "1. DICOM Prep & NIfTI Resampling", "seconds": round(time.time() - t0, 2)})
 
-        # 2. CADS 9-task whole-body organ segmentation
+        # 2. CADS 9-task whole-body organ segmentation (shared across same-acquisition reconstructions)
         t0 = time.time()
         if data["needs_cads"]:
-            ct_pipeline.run_cads(work, shlex.split(args.cads_command), config_json["cads"]["args"])
+            cads_map: list[int] | None = None
+            summary_path = args.study.resolve().parent / "series_summary.json"
+            if summary_path.exists():
+                try:
+                    cads_map = json.loads(summary_path.read_text(encoding="utf-8")).get("selected_cads_map")
+                except Exception:
+                    cads_map = None
+
+            if isinstance(cads_map, list) and len(cads_map) == len(data["series"]):
+                for idx, canon_idx in enumerate(cads_map):
+                    if canon_idx != idx:
+                        link_path = work / "cads_in" / f"series{idx:03d}.nii.gz"
+                        if link_path.exists() or link_path.is_symlink():
+                            link_path.unlink()
+
+            cads_args = list(config_json["cads"]["args"])
+            cpu_cnt = min(8, os.cpu_count() or 4)
+            os.environ.setdefault("OMP_NUM_THREADS", str(cpu_cnt))
+            for k in range(len(cads_args) - 1):
+                if cads_args[k] in ("-np", "-ns"):
+                    cads_args[k + 1] = str(cpu_cnt)
+
+            ct_pipeline.run_cads(work, shlex.split(args.cads_command), cads_args)
+
+            if isinstance(cads_map, list) and len(cads_map) == len(data["series"]):
+                import nibabel as nib
+                import numpy as np
+                from scipy.ndimage import affine_transform
+
+                def _copy_or_resample_task(job_args: tuple[int, int, int]) -> None:
+                    sec_idx, canon_idx, task_id = job_args
+                    found = sorted((work / "cads_out").rglob(f"*series{canon_idx:03d}*part_{task_id}*.nii.gz"))
+                    if not found:
+                        found = sorted((work / "cads_out").rglob(f"*series{canon_idx:03d}*{task_id}*.nii.gz"))
+                    if not found:
+                        return
+                    src_img = nib.load(str(found[0]))
+                    tgt_img = nib.load(str(work / f"raw_{sec_idx:03d}.nii.gz"))
+                    tgt_shape = tuple(tgt_img.shape[:3])
+                    tgt_aff = np.asarray(tgt_img.affine, dtype=np.float64)
+                    src_aff = np.asarray(src_img.affine, dtype=np.float64)
+
+                    if tuple(src_img.shape[:3]) == tgt_shape and np.allclose(src_aff, tgt_aff, rtol=0, atol=1e-3):
+                        out_arr = np.asarray(src_img.dataobj, dtype=np.uint8)
+                    else:
+                        src_arr = np.asarray(src_img.dataobj, dtype=np.uint8)
+                        M = np.linalg.inv(src_aff) @ tgt_aff
+                        out_arr = affine_transform(
+                            src_arr,
+                            M[:3, :3],
+                            offset=M[:3, 3],
+                            output_shape=tgt_shape,
+                            order=0,
+                            mode="constant",
+                            cval=0,
+                            output=np.uint8,
+                        )
+                    out_dir_sec = work / "cads_out" / f"series{sec_idx:03d}"
+                    out_dir_sec.mkdir(parents=True, exist_ok=True)
+                    out_file = out_dir_sec / f"series{sec_idx:03d}_part_{task_id}.nii.gz"
+                    out_nii = nib.Nifti1Image(out_arr, tgt_aff)
+                    with gzip.open(out_file, "wb", compresslevel=1) as gzf:
+                        gzf.write(out_nii.to_bytes())
+
+                copy_jobs = [
+                    (idx, canon_idx, task_id)
+                    for idx, canon_idx in enumerate(cads_map)
+                    if canon_idx != idx
+                    for task_id in range(551, 560)
+                ]
+                if copy_jobs:
+                    with ThreadPoolExecutor(max_workers=min(4, len(copy_jobs))) as pool:
+                        list(pool.map(_copy_or_resample_task, copy_jobs))
         stages.append({"stage": "2. CADS Organ Segmentation (9 tasks / 167 structures)", "seconds": round(time.time() - t0, 2)})
 
         device = ct_infer.select_device(args.device)

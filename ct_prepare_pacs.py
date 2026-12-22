@@ -424,6 +424,8 @@ def inspect_and_prepare(
                 "image_type": img_type,
                 "slices": n_files,
                 "matrix": f"{rows}x{cols}",
+                "rows": int(rows),
+                "cols": int(cols),
                 "slice_thickness_mm": float(thickness) if thickness is not None else None,
                 "slice_spacing_mm": round(slice_spacing, 3) if slice_spacing is not None else None,
                 "plane": plane,
@@ -480,6 +482,12 @@ def inspect_and_prepare(
 
     chosen_uids: list[str] = []
     chosen_time_buckets: set[int] = set()
+    chosen_z_time_role: set[tuple[int, int | None, str]] = set()
+    chosen_z_contrast_buckets: set[tuple[int, int | None]] = set()
+    uid_to_zgroup: dict[str, int] = {}
+    for gi, grp in enumerate(z_groups):
+        for item in grp["items"]:
+            uid_to_zgroup[item["series_instance_uid"]] = gi
 
     def _time_bucket(c: dict) -> int | None:
         t = c.get("acq_time_sec")
@@ -492,6 +500,10 @@ def inspect_and_prepare(
             tb = _time_bucket(c)
             if tb is not None:
                 chosen_time_buckets.add(tb)
+            gi = uid_to_zgroup.get(uid, -1)
+            chosen_z_time_role.add((gi, tb, c["role"]))
+            if c["has_contrast"] or c["pixel_contrast"]:
+                chosen_z_contrast_buckets.add((gi, tb))
 
     # Pass 1: One primary soft/non-bone baseline reconstruction per distinct anatomical Z-group
     for grp in z_groups:
@@ -500,10 +512,16 @@ def inspect_and_prepare(
         items = grp["items"]
         soft_pool = [c for c in items if c["role"] in ("soft", "unknown") and not c["is_secondary"]]
         pick_pool = soft_pool or [c for c in items if not c["is_secondary"]] or items
-        # Prefer largest Z-span, non-delayed, baseline/non-contrast first (contrast phase picked in Pass 3)
+        # Prefer full Z-span, 512x512 baseline (faster/cleaner CADS), non-contrast first
         best = max(
             pick_pool,
-            key=lambda c: (c["z_span_mm"], c["slices"], 0 if c["has_contrast"] else 1, -c["series_number"]),
+            key=lambda c: (
+                round(c["z_span_mm"] / 15.0),
+                1 if c["rows"] <= 512 and c["cols"] <= 512 else 0,
+                c["slices"],
+                0 if c["has_contrast"] else 1,
+                -c["series_number"],
+            ),
         )
         _select(best)
 
@@ -516,11 +534,11 @@ def inspect_and_prepare(
             if c["role"] == "lung" and not c["is_secondary"] and c["series_instance_uid"] not in chosen_uids
         ]
         if lung_pool:
-            best_lung = max(lung_pool, key=lambda c: (c["z_span_mm"], c["slices"], c["sharpness"]))
+            best_lung = max(lung_pool, key=lambda c: (c["slices"], c["z_span_mm"], c["sharpness"]))
             _select(best_lung)
 
-    # Pass 3: Add peak IV-contrast / vascular-enhanced series per Z-group (tagged OR pixel-detected)
-    for grp in z_groups:
+    # Pass 3: Add peak IV-contrast / vascular-enhanced series per Z-group ONLY if that (Z-group, time_bucket) isn't already represented as contrast
+    for gi, grp in enumerate(z_groups):
         if len(chosen_uids) >= max_series:
             break
         ce_pool = [
@@ -528,11 +546,12 @@ def inspect_and_prepare(
             if (c["has_contrast"] or c["pixel_contrast"])
             and not c["is_secondary"]
             and c["series_instance_uid"] not in chosen_uids
+            and (gi, _time_bucket(c)) not in chosen_z_contrast_buckets
         ]
         if ce_pool:
             best_ce = max(
                 ce_pool,
-                key=lambda c: (c["vascular_enh_frac"], c["vascular_p95"], c["z_span_mm"], c["slices"]),
+                key=lambda c: (1 if c["role"] in ("soft", "unknown") else 0, c["vascular_enh_frac"], c["vascular_p95"], c["z_span_mm"], c["slices"]),
             )
             _select(best_ce)
 
@@ -550,13 +569,45 @@ def inspect_and_prepare(
         if _time_bucket(c) not in chosen_time_buckets:
             _select(c)
 
-    # Pass 5: Final fallback fill up to max_series by coverage, slice count, and sharpness diversity
-    for c in sorted(eligible, key=lambda x: (0 if x["is_secondary"] else 1, x["z_span_mm"], x["slices"]), reverse=True):
+    # Pass 5: Add distinct role diversity (e.g., bone kernel) without adding coarser duplicates of already-selected (z_group, time_bucket, role)
+    for c in sorted(eligible, key=lambda x: (0 if x["is_secondary"] else 1, x["slices"], x["z_span_mm"]), reverse=True):
         if len(chosen_uids) >= max_series:
             break
-        _select(c)
+        gi = uid_to_zgroup.get(c["series_instance_uid"], -1)
+        if (gi, _time_bucket(c), c["role"]) not in chosen_z_time_role:
+            _select(c)
 
     chosen_set = set(chosen_uids)
+    uid_to_candidate = {c["series_instance_uid"]: c for c in raw_candidates}
+    selected_cands = [uid_to_candidate[uid] for uid in chosen_uids]
+
+    # Map each selected series (0..N-1) to a canonical CADS index when multiple reconstructions
+    # come from the exact same AcquisitionTime and anatomical Z-extent (e.g., MED 512x512 + INSPIRATION 768x768).
+    selected_cads_map: list[int] = list(range(len(selected_cands)))
+    for j, cj in enumerate(selected_cands):
+        best_canon = j
+        best_score = (cj["rows"] * cj["cols"], 0 if cj["role"] == "soft" else 1, j)
+        for i, ci in enumerate(selected_cands):
+            if i == j:
+                continue
+            if (
+                ci["acq_time_sec"] is not None
+                and cj["acq_time_sec"] is not None
+                and abs(ci["acq_time_sec"] - cj["acq_time_sec"]) <= 3.0
+                and _z_overlap_ratio(ci["z_range"], cj["z_range"]) >= 0.85
+            ):
+                score_i = (ci["rows"] * ci["cols"], 0 if ci["role"] == "soft" else 1, i)
+                if score_i < best_score:
+                    best_score = score_i
+                    best_canon = i
+        selected_cads_map[j] = best_canon
+    # Ensure canonical roots point to themselves transitively
+    for j in range(len(selected_cads_map)):
+        root = selected_cads_map[j]
+        while selected_cads_map[root] != root:
+            root = selected_cads_map[root]
+        selected_cads_map[j] = root
+
     for c in eligible:
         if c["series_instance_uid"] not in chosen_set:
             c["reason"] = "redundant_kernel_or_phase_for_ai (study fully represented by selected reconstructions)"
@@ -618,6 +669,7 @@ def inspect_and_prepare(
                 "contrast_series_present": has_contrast,
                 "detected_study_type_id": resolved_study_type,
                 "selected_series_count": len(selected_series),
+                "selected_cads_map": selected_cads_map,
                 "series": series_report,
             },
             indent=2,
