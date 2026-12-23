@@ -65,7 +65,8 @@ def ensure_weights() -> None:
     snapshot_download(
         repo_id="Forithmus/FORA",
         repo_type="dataset",
-        allow_patterns=["weights/ct/*", "weights/ct/calipers/*", "weights/dinov2-large/*"],
+        allow_patterns=["weights/ct/**", "weights/dinov2-large/**"],
+        ignore_patterns=["weights/ct/writer.pt"],
         local_dir=str(WEIGHTS_REPO_DIR),
         token=token,
     )

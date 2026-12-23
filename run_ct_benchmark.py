@@ -200,9 +200,45 @@ def main() -> None:
         if anatomy is None:
             ct_pipeline.no_measurements(work, uid)
         ct_pipeline.evidence(
-            work, config_path, assets, targets, labels, uid, device, with_measurements=args.measurements == "on"
+            work, config_path, assets, targets, labels, uid, device, with_measurements=False
         )
         ct_pipeline.cleanup_gpu()
+        if targets and args.measurements == "on":
+            try:
+                from fora.reportgen.measure.lesion_measure import run as lesion_calipers
+
+                mcfg = config_json["measurements"]["calipers"]
+                groups = json.loads(assets.caliper_groups.read_text())
+                common = [
+                    "--cases", work / "cases.jsonl",
+                    "--h5-root", work / "measure",
+                    "--regions-dir", work / "regions",
+                    "--encoder-ckpt", assets.encoder,
+                    "--mil-ckpt", assets.mil,
+                    "--mil-config", config_path,
+                    "--normalization", assets.normalization,
+                    "--dino2d", assets.dinov2,
+                ]
+                if mcfg.get("ln_short_axis"):
+                    common.append("--ln-short-axis")
+                lesion_text = lesion_calipers(
+                    work / "extent",
+                    work / "calipers",
+                    schema=json.loads(assets.measurement_schema.read_text()),
+                    groups=groups,
+                    heads={g: assets.caliper_head(g) for g in groups},
+                    scales={g: json.loads(assets.caliper_scale(g).read_text()) for g in groups},
+                    common_args=common,
+                    workers=int(mcfg.get("workers", 2)),
+                )
+                anatomy_text = json.loads((work / "measurement_text.json").read_text())
+                ct_inputs.save_json(work / "measurement_text.json", dict(lesion_text, **anatomy_text))
+            except Exception as cal_err:
+                print(f"[caliper_warn] Lesion calipers skipped after cleanup: {cal_err}", flush=True)
+                for log_f in sorted((work / "calipers").glob("*.log")):
+                    print(f"--- {log_f.name} ---\n{log_f.read_text(errors='replace')[-4000:]}", flush=True)
+            finally:
+                ct_pipeline.cleanup_gpu()
         region_names = json.loads(assets.region_names.read_text())
         result["evidence"] = ct_pipeline.evidence_foci(work, labels, region_names, case["views"])
         lesion_path = work / "calipers/measurements.json"
