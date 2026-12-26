@@ -113,26 +113,96 @@ def main() -> None:
                 import numpy as np
                 from scipy.ndimage import affine_transform
 
-                def _copy_or_resample_task(job_args: tuple[int, int, int]) -> None:
-                    sec_idx, canon_idx, task_id = job_args
-                    found = sorted((work / "cads_out").rglob(f"*series{canon_idx:03d}*part_{task_id}*.nii.gz"))
-                    if not found:
-                        found = sorted((work / "cads_out").rglob(f"*series{canon_idx:03d}*{task_id}*.nii.gz"))
-                    if not found:
-                        return
-                    src_img = nib.load(str(found[0]))
-                    tgt_img = nib.load(str(work / f"raw_{sec_idx:03d}.nii.gz"))
-                    tgt_shape = tuple(tgt_img.shape[:3])
-                    tgt_aff = np.asarray(tgt_img.affine, dtype=np.float64)
-                    src_aff = np.asarray(src_img.affine, dtype=np.float64)
+                # Group all target tasks by (sec_idx, canon_idx) so affine geometry is computed once per pair on GPU
+                pair_tasks: dict[tuple[int, int], list[tuple[int, Path]]] = {}
+                for idx, canon_idx in enumerate(cads_map):
+                    if canon_idx == idx:
+                        continue
+                    tasks_for_pair: list[tuple[int, Path]] = []
+                    for task_id in range(551, 560):
+                        found = sorted((work / "cads_out").rglob(f"*series{canon_idx:03d}*part_{task_id}*.nii.gz"))
+                        if not found:
+                            found = sorted((work / "cads_out").rglob(f"*series{canon_idx:03d}*{task_id}*.nii.gz"))
+                        if found:
+                            tasks_for_pair.append((task_id, found[0]))
+                    if tasks_for_pair:
+                        pair_tasks[(idx, canon_idx)] = tasks_for_pair
 
-                    if tuple(src_img.shape[:3]) == tgt_shape and np.allclose(src_aff, tgt_aff, rtol=0, atol=1e-3):
-                        out_arr = np.asarray(src_img.dataobj, dtype=np.uint8)
-                    else:
-                        src_arr = np.asarray(src_img.dataobj, dtype=np.uint8)
-                        M = np.linalg.inv(src_aff) @ tgt_aff
+                write_jobs: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+                use_cuda_resample = torch.cuda.is_available()
+
+                for (sec_idx, _canon_idx), tasks_for_pair in pair_tasks.items():
+                    tgt_img = nib.load(str(work / f"raw_{sec_idx:03d}.nii.gz"))
+                    tgt_shape = tuple(int(v) for v in tgt_img.shape[:3])
+                    tgt_aff = np.asarray(tgt_img.affine, dtype=np.float64)
+
+                    loaded_tasks: list[tuple[int, tuple[int, int, int], np.ndarray, np.ndarray]] = []
+                    for task_id, src_path in tasks_for_pair:
+                        src_img = nib.load(str(src_path))
+                        s_shape = tuple(int(v) for v in src_img.shape[:3])
+                        s_aff = np.asarray(src_img.affine, dtype=np.float64)
+                        s_arr = np.asarray(src_img.dataobj, dtype=np.uint8)
+                        if s_shape == tgt_shape and np.allclose(s_aff, tgt_aff, rtol=0, atol=1e-3):
+                            write_jobs.append((sec_idx, task_id, s_arr, tgt_aff))
+                        else:
+                            loaded_tasks.append((task_id, s_shape, s_aff, s_arr))
+
+                    if loaded_tasks and use_cuda_resample:
+                        try:
+                            ref_shape, ref_aff = loaded_tasks[0][1], loaded_tasks[0][2]
+                            same_geom = all(
+                                sh == ref_shape and np.allclose(af, ref_aff, rtol=0, atol=1e-4)
+                                for _, sh, af, _ in loaded_tasks
+                            )
+                            if same_geom:
+                                M = np.linalg.inv(ref_aff) @ tgt_aff
+                                tx, ty, tz = tgt_shape
+                                sx, sy, sz = ref_shape
+                                resampled_map: dict[int, np.ndarray] = {
+                                    tid: np.empty(tgt_shape, dtype=np.uint8) for tid, _, _, _ in loaded_tasks
+                                }
+                                with torch.inference_mode():
+                                    src_tensors = [
+                                        (tid, torch.from_numpy(np.ascontiguousarray(arr)).to("cuda:0"))
+                                        for tid, _, _, arr in loaded_tasks
+                                    ]
+                                    A = torch.tensor(M[:3, :3], device="cuda:0", dtype=torch.float32)
+                                    b = torch.tensor(M[:3, 3], device="cuda:0", dtype=torch.float32)
+                                    ix = torch.arange(tx, device="cuda:0", dtype=torch.float32)[:, None, None]
+                                    iy = torch.arange(ty, device="cuda:0", dtype=torch.float32)[None, :, None]
+                                    ux_xy = A[0, 0] * ix + A[0, 1] * iy + b[0]
+                                    vx_xy = A[1, 0] * ix + A[1, 1] * iy + b[1]
+                                    wx_xy = A[2, 0] * ix + A[2, 1] * iy + b[2]
+                                    z_chunk = 16
+                                    for z0 in range(0, tz, z_chunk):
+                                        z1 = min(tz, z0 + z_chunk)
+                                        iz = torch.arange(z0, z1, device="cuda:0", dtype=torch.float32)[None, None, :]
+                                        iu = torch.round(ux_xy + A[0, 2] * iz).to(torch.int64)
+                                        iv = torch.round(vx_xy + A[1, 2] * iz).to(torch.int64)
+                                        iw = torch.round(wx_xy + A[2, 2] * iz).to(torch.int64)
+                                        valid = (
+                                            (iu >= 0) & (iu < sx) & (iv >= 0) & (iv < sy) & (iw >= 0) & (iw < sz)
+                                        )
+                                        iu_c = iu.clamp_(0, sx - 1)
+                                        iv_c = iv.clamp_(0, sy - 1)
+                                        iw_c = iw.clamp_(0, sz - 1)
+                                        for tid, src_t in src_tensors:
+                                            slab = src_t[iu_c, iv_c, iw_c]
+                                            slab.mul_(valid.to(torch.uint8))
+                                            resampled_map[tid][:, :, z0:z1] = slab.cpu().numpy()
+                                    del src_tensors
+                                torch.cuda.empty_cache()
+                                for tid, out_arr in resampled_map.items():
+                                    write_jobs.append((sec_idx, tid, out_arr, tgt_aff))
+                                loaded_tasks = []
+                        except Exception as gpu_res_err:
+                            print(f"[cads_resample] GPU fallback to CPU scipy: {gpu_res_err}", flush=True)
+                            torch.cuda.empty_cache()
+
+                    for task_id, _s_shape, s_aff, s_arr in loaded_tasks:
+                        M = np.linalg.inv(s_aff) @ tgt_aff
                         out_arr = affine_transform(
-                            src_arr,
+                            s_arr,
                             M[:3, :3],
                             offset=M[:3, 3],
                             output_shape=tgt_shape,
@@ -141,6 +211,10 @@ def main() -> None:
                             cval=0,
                             output=np.uint8,
                         )
+                        write_jobs.append((sec_idx, task_id, out_arr, tgt_aff))
+
+                def _write_resampled_nifti(job: tuple[int, int, np.ndarray, np.ndarray]) -> None:
+                    sec_idx, task_id, out_arr, tgt_aff = job
                     out_dir_sec = work / "cads_out" / f"series{sec_idx:03d}"
                     out_dir_sec.mkdir(parents=True, exist_ok=True)
                     out_file = out_dir_sec / f"series{sec_idx:03d}_part_{task_id}.nii.gz"
@@ -148,15 +222,9 @@ def main() -> None:
                     with gzip.open(out_file, "wb", compresslevel=1) as gzf:
                         gzf.write(out_nii.to_bytes())
 
-                copy_jobs = [
-                    (idx, canon_idx, task_id)
-                    for idx, canon_idx in enumerate(cads_map)
-                    if canon_idx != idx
-                    for task_id in range(551, 560)
-                ]
-                if copy_jobs:
-                    with ThreadPoolExecutor(max_workers=min(4, len(copy_jobs))) as pool:
-                        list(pool.map(_copy_or_resample_task, copy_jobs))
+                if write_jobs:
+                    with ThreadPoolExecutor(max_workers=min(6, len(write_jobs))) as pool:
+                        list(pool.map(_write_resampled_nifti, write_jobs))
         stages.append({"stage": "2. CADS Organ Segmentation (9 tasks / 167 structures)", "seconds": round(time.time() - t0, 2)})
 
         device = ct_infer.select_device(args.device)

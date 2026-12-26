@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -25,7 +27,6 @@ from typing import Any
 import nibabel as nib
 import numpy as np
 import runpod
-from huggingface_hub import snapshot_download
 
 APP_DIR = Path("/app")
 FORA_ROOT = APP_DIR / "FORA"
@@ -52,25 +53,57 @@ FINDING_PALETTE = (
 )
 
 
-def ensure_weights() -> None:
+def _configure_fast_hf_transfer() -> None:
+    """Enable high-speed Rust/Xet transfers before huggingface_hub constants are evaluated."""
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    try:
+        import importlib.metadata
+        ver = importlib.metadata.version("huggingface_hub")
+        major = int(str(ver).split(".", 1)[0])
+        if major < 1:
+            import hf_transfer  # noqa: F401
+            os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    except Exception:
+        os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
+
+
+def ensure_weights() -> float:
     """Download FORA CT + Calipers + DINOv2-large into Container Disk once per worker lifecycle."""
     marker = WEIGHTS_DIR / "ct"
     if marker.exists() and any(marker.iterdir()):
-        return
+        return 0.0
     token = os.environ.get("HF_TOKEN", "").strip()
     if not token:
         raise RuntimeError("Missing HF_TOKEN environment variable on RunPod Serverless endpoint.")
-    print("[init] Downloading FORA CT + DINOv2-large weights to container disk (no Network Volume needed)...")
+    t0 = time.time()
+    _configure_fast_hf_transfer()
+    from huggingface_hub import constants as hf_constants, snapshot_download
+
+    print("[init] Downloading FORA CT + DINOv2-large weights to container disk (fast transfer enabled)...")
     WEIGHTS_REPO_DIR.mkdir(parents=True, exist_ok=True)
-    snapshot_download(
-        repo_id="Forithmus/FORA",
-        repo_type="dataset",
-        allow_patterns=["weights/ct/**", "weights/dinov2-large/**"],
-        ignore_patterns=["weights/ct/writer.pt"],
-        local_dir=str(WEIGHTS_REPO_DIR),
-        token=token,
-    )
-    print("[init] FORA CT weights ready.")
+    dl_kwargs = {
+        "repo_id": "Forithmus/FORA",
+        "repo_type": "dataset",
+        "allow_patterns": ["weights/ct/**", "weights/dinov2-large/**"],
+        "ignore_patterns": ["weights/ct/writer.pt", "**/*.md", "**/.gitattributes"],
+        "local_dir": str(WEIGHTS_REPO_DIR),
+        "token": token,
+        "max_workers": 16,
+    }
+    try:
+        snapshot_download(**dl_kwargs)
+    except Exception as dl_err:
+        if os.environ.get("HF_HUB_ENABLE_HF_TRANSFER") or getattr(hf_constants, "HF_HUB_ENABLE_HF_TRANSFER", False):
+            print(f"[init] Fast HF transfer fallback ({dl_err}); retrying standard download...")
+            os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+            if hasattr(hf_constants, "HF_HUB_ENABLE_HF_TRANSFER"):
+                hf_constants.HF_HUB_ENABLE_HF_TRANSFER = False
+            snapshot_download(**dl_kwargs)
+        else:
+            raise
+    elapsed = round(time.time() - t0, 2)
+    print(f"[init] FORA CT weights ready in {elapsed}s.")
+    return elapsed
 
 
 def _build_semantic_cads_nifti_b64(work: Path) -> str | None:
@@ -119,7 +152,8 @@ def _build_semantic_cads_nifti_b64(work: Path) -> str | None:
 
     out_nii = nib.Nifti1Image(sem, ct_nii.affine)
     tmp_path = work / "cads_semantic.nii.gz"
-    nib.save(out_nii, str(tmp_path))
+    with gzip.open(tmp_path, "wb", compresslevel=1) as gzf:
+        gzf.write(out_nii.to_bytes())
     return base64.b64encode(tmp_path.read_bytes()).decode("ascii")
 
 
@@ -206,14 +240,14 @@ def _to_web_pacs_findings(academic: dict[str, Any], raw_result: dict[str, Any]) 
 
 
 def handler(job: dict[str, Any]) -> dict[str, Any]:
-    ensure_weights()
+    weight_init_sec = ensure_weights()
     inp = job.get("input") or {}
     zip_url = inp.get("dicom_zip_url")
     raw_study_id = str(inp.get("study_id") or job.get("id") or "medeep-ct-study")
     study_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_study_id).strip("_.-")[:64] or "medeep-ct-study"
     raw_st = inp.get("study_type")
     study_type = int(raw_st) if raw_st is not None else None
-    export_mask = bool(inp.get("export_cads_mask", True))
+    export_mask = bool(inp.get("export_cads_mask", False))
 
     if not zip_url:
         return {"error": "Missing input.dicom_zip_url"}
@@ -252,6 +286,7 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
         series_summary = json.loads((prep_dir / "series_summary.json").read_text(encoding="utf-8"))
         academic = build_academic_report(raw_result, timings=timings, series_summary=series_summary)
 
+        timings["weight_init_seconds"] = weight_init_sec
         response: dict[str, Any] = {
             "study_id": study_id,
             "findings": _to_web_pacs_findings(academic, raw_result),
@@ -261,7 +296,9 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
             "timings": timings,
         }
         if export_mask:
+            t_mask0 = time.time()
             mask_b64 = _build_semantic_cads_nifti_b64(work_dir)
+            timings["mask_pack_seconds"] = round(time.time() - t_mask0, 2)
             if mask_b64:
                 response["cads_mask_nii_gz_b64"] = mask_b64
 

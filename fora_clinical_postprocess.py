@@ -25,7 +25,7 @@ from typing import Any
 DOMAIN_CONFIG: dict[str, dict[str, Any]] = {
     "cardiovascular": {
         "system": "Heart & Great Vessels",
-        "allowed_regions": ("heart", "mediastinum", "aorta_thoracic", "aorta_abdominal", "pulmonary_artery", "pulmonary_arteries", "vessels"),
+        "allowed_regions": ("heart", "mediastinum", "esophagus", "aorta_thoracic", "aorta_abdominal", "pulmonary_artery", "pulmonary_arteries", "vessels"),
         "preferred_series": "Soft-Tissue / Mediastinal Kernel",
     },
     "pulmonary": {
@@ -83,7 +83,11 @@ CONCEPT_PATTERNS: tuple[tuple[tuple[str, ...], str, str, int], ...] = (
     (("fibrotic sequela",), "pulmonary", "pulmonary_fibrotic_sequela", 3),
     (("interstitial thickening", "interlobular septal", "peribronchial thickening"), "pulmonary", "pulmonary_interstitial", 2),
     (("cardiomegaly",), "cardiovascular", "cardiomegaly", 3),
-    (("aortic", "aneurysm", "pulmonary artery"), "cardiovascular", "vascular_caliber", 3),
+    (("aortic", "aneurysm", "pulmonary artery", "pulmonary trunk"), "cardiovascular", "vascular_caliber", 3),
+    (("pericardial", "coronary", "hiatal hernia", "esophag", "mediastin"), "cardiovascular", "mediastinal_cardiac", 2),
+    (("pneumonia", "pulmonary infection", "consolidation"), "pulmonary", "pulmonary_infection", 2),
+    (("tree-in-bud", "small airways", "airway dilatation", "bronchiectasis", "peribronchial", "bronch"), "pulmonary", "pulmonary_airways", 2),
+    (("emphysema", "pleural", "pneumothorax", "pulmonary", "lung"), "pulmonary", "pulmonary_general", 2),
     (("cyst",), "general", "generic_cyst", 1),
     (("nodule", "lesion", "mass"), "general", "generic_lesion", 1),
 )
@@ -190,21 +194,23 @@ def _classify_concept(name: str, regions: list[str] | None = None) -> tuple[str,
 
 
 def _infer_domain_from_regions(regions: list[str]) -> str:
-    reg_set = {r.lower() for r in regions}
-    if reg_set & {"intracranial", "skull", "orbit", "sinonasal", "temporal_bone", "oral_dental", "pharynx_larynx", "salivary", "thyroid", "neck", "neck_vessels"}:
-        return "head_neck"
-    if reg_set & {"kidneys", "ureters", "kidney_l", "kidney_r", "adrenal", "adrenals"}:
-        return "abdomen_renal"
-    if reg_set & {"liver", "biliary", "gallbladder"}:
-        return "abdomen_liver"
-    if reg_set & {"pelvis", "bladder", "prostate", "uterus", "adnexa", "bowel", "colon", "small_bowel", "peritoneum", "pancreas", "spleen", "stomach", "abdominal_vessels", "groin"}:
-        return "abdomen_pelvis"
-    if reg_set & {"spine", "spine_thoracic", "spine_lumbosacral", "spine_cervical", "vertebrae", "bones", "ribs", "shoulder", "pelvic_bones_hips"}:
-        return "spine_bone"
-    if reg_set & {"heart", "aorta_thoracic", "aorta_abdominal", "pulmonary_artery", "pulmonary_arteries"}:
-        return "cardiovascular"
-    if reg_set & {"lungs", "lung_rul", "lung_rml", "lung_rll", "lung_lul", "lung_lll", "pleura", "trachea", "airway", "hila"}:
-        return "pulmonary"
+    """Resolve anatomical domain by ranked FORA region priority (never let low-weight tail tags override primary organ)."""
+    for r in regions:
+        reg = r.lower()
+        if reg in {"intracranial", "skull", "orbit", "sinonasal", "temporal_bone", "oral_dental", "pharynx_larynx", "salivary", "thyroid", "neck", "neck_vessels"}:
+            return "head_neck"
+        if reg in {"lungs", "lung_rul", "lung_rml", "lung_rll", "lung_lul", "lung_lll", "pleura", "trachea", "airway", "bronchi", "hila"}:
+            return "pulmonary"
+        if reg in {"heart", "mediastinum", "esophagus", "aorta_thoracic", "aorta_abdominal", "pulmonary_artery", "pulmonary_arteries", "vessels"}:
+            return "cardiovascular"
+        if reg in {"kidneys", "ureters", "kidney_l", "kidney_r", "adrenal", "adrenals"}:
+            return "abdomen_renal"
+        if reg in {"liver", "biliary", "gallbladder"}:
+            return "abdomen_liver"
+        if reg in {"spine", "spine_thoracic", "spine_lumbosacral", "spine_cervical", "vertebrae", "bones", "ribs", "shoulder", "sternum", "pelvic_bones_hips"}:
+            return "spine_bone"
+        if reg in {"pelvis", "bladder", "prostate", "uterus", "adnexa", "bowel", "colon", "small_bowel", "peritoneum", "pancreas", "spleen", "stomach", "abdominal_vessels", "groin"}:
+            return "abdomen_pelvis"
     return "general"
 
 
@@ -284,10 +290,17 @@ def _extract_unit_candidates(
     units: list[dict[str, Any]] = []
     split_audit: list[dict[str, Any]] = []
 
-    positive_findings = [
+    confident_findings = [
         f for f in result.get("findings", [])
-        if f.get("confident") or f.get("possible") or float(f.get("probability", 0.0)) >= 0.20
+        if f.get("confident") or float(f.get("probability", 0.0)) >= 0.50
     ]
+    if confident_findings:
+        positive_findings = confident_findings
+    else:
+        positive_findings = [
+            f for f in result.get("findings", [])
+            if float(f.get("probability", 0.0)) >= 0.25
+        ][:5]
     positive_findings.sort(key=lambda x: -float(x.get("probability", 0.0)))
 
     for f in positive_findings:
@@ -647,7 +660,7 @@ def _build_rsna_narrative(
         size_part = f" measuring {item['caliper_mm']}" if item.get("caliper_mm") else ""
         note = ""
         if item["family"] == "pulmonary_nodule":
-            note = " (borderline detection; Fleischner Society follow-up guidelines apply for solid nodules < 6 mm based on clinical risk)."
+            note = " (Fleischner Society follow-up guidelines apply based on measured nodule diameter and clinical risk)."
         lung_lines.append(
             f"[{item['status']}] {item['title']}{size_part} in {loc} "
             f"(representative calibrated p={item['representative_prob']}%){note}"
