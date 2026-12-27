@@ -194,7 +194,7 @@ def _to_web_pacs_findings(academic: dict[str, Any], raw_result: dict[str, Any]) 
         ev = ev_by_idx.get(int(cl["representative_index"])) if cl.get("representative_index") is not None else None
         raw_foci = (ev or {}).get("foci") or []
         foci = []
-        for idx, foc in enumerate(raw_foci[:3]):
+        for idx, foc in enumerate(raw_foci[:8]):
             regs = [str(r.get("name", "")) for r in (foc.get("regions") or []) if r.get("name")]
             foci.append({
                 "rank": int(foc.get("rank", idx)),
@@ -259,6 +259,9 @@ def _to_web_pacs_findings(academic: dict[str, Any], raw_result: dict[str, Any]) 
         }
         if caliper_geom is not None:
             item_out["caliperGeom"] = caliper_geom
+        ev_map = (ev or {}).get("evidence_map")
+        if isinstance(ev_map, dict) and ev_map.get("cellsB64"):
+            item_out["evidenceMap"] = ev_map
         out.append(item_out)
 
     return out

@@ -100,7 +100,7 @@ def main() -> None:
                             link_path.unlink()
 
             cads_args = list(config_json["cads"]["args"])
-            cpu_cnt = min(8, os.cpu_count() or 4)
+            cpu_cnt = min(12, os.cpu_count() or 4)
             os.environ.setdefault("OMP_NUM_THREADS", str(cpu_cnt))
             for k in range(len(cads_args) - 1):
                 if cads_args[k] in ("-np", "-ns"):
@@ -260,15 +260,25 @@ def main() -> None:
             ),
         )
 
-        # 5. Spatial Evidence, Renderings, CADS Anatomy Measurements & DINOv2 Calipers
+        # 5. Spatial Evidence (with exact 3D heatmap export, skipping unused JPEG renders), CADS Anatomy & DINOv2 Calipers
         t0 = time.time()
         uid = data["study_id"]
         targets = sorted(set(selection.confident) | set(selection.possible))
         anatomy = ct_pipeline.anatomy_measurements(work, assets, targets) if args.measurements == "on" else None
         if anatomy is None:
             ct_pipeline.no_measurements(work, uid)
-        ct_pipeline.evidence(
-            work, config_path, assets, targets, labels, uid, device, with_measurements=False
+        from evidence_map_export import evidence_with_map
+
+        evidence_maps = evidence_with_map(
+            work,
+            config_path,
+            assets,
+            targets,
+            labels,
+            uid,
+            device,
+            with_measurements=False,
+            render_jpegs=0,
         )
         ct_pipeline.cleanup_gpu()
         if targets and args.measurements == "on":
@@ -309,6 +319,10 @@ def main() -> None:
                 ct_pipeline.cleanup_gpu()
         region_names = json.loads(assets.region_names.read_text())
         result["evidence"] = ct_pipeline.evidence_foci(work, labels, region_names, case["views"])
+        for ev_item in result["evidence"]:
+            em = evidence_maps.get(int(ev_item["index"]))
+            if em is not None:
+                ev_item["evidence_map"] = em
         lesion_path = work / "calipers/measurements.json"
         result["measurements_output"] = (
             None
