@@ -221,7 +221,29 @@ def _to_web_pacs_findings(academic: dict[str, Any], raw_result: dict[str, Any]) 
             for s in (cl.get("sub_concepts") or [])
         ]
 
-        out.append({
+        raw_cg = cl.get("caliper_geom")
+        caliper_geom = None
+        if isinstance(raw_cg, dict) and raw_cg.get("center_sra"):
+            caliper_geom = {
+                "source": str(raw_cg.get("source", "axial2d")),
+                "centerSra": [round(float(x), 3) for x in raw_cg["center_sra"]],
+                "longAxisSra": [[round(float(x), 3) for x in pt] for pt in (raw_cg.get("long_axis_sra") or [])],
+                "shortAxisSra": [[round(float(x), 3) for x in pt] for pt in (raw_cg.get("short_axis_sra") or [])],
+                "contourSra": [[round(float(x), 3) for x in pt] for pt in (raw_cg.get("contour_sra") or [])],
+                "peakTokenMmSra": [round(float(x), 3) for x in raw_cg["peak_token_mm_sra"]] if raw_cg.get("peak_token_mm_sra") else None,
+                "rawLongMm": round(float(raw_cg["raw_long_mm"]), 2) if raw_cg.get("raw_long_mm") is not None else None,
+                "rawShortMm": round(float(raw_cg["raw_short_mm"]), 2) if raw_cg.get("raw_short_mm") is not None else None,
+                "calibrationMultiplier": round(float(raw_cg.get("calibration_multiplier", 1.0)), 4),
+                "pixelMm": round(float(raw_cg["pixel_mm"]), 4) if raw_cg.get("pixel_mm") is not None else None,
+                "sliceSMm": round(float(raw_cg["slice_s_mm"]), 3) if raw_cg.get("slice_s_mm") is not None else None,
+                "viewIndex": int(raw_cg["view_index"]) if raw_cg.get("view_index") is not None else None,
+                "seriesIndex": int(raw_cg["series_index"]) if raw_cg.get("series_index") is not None else None,
+                "fovMm": round(float(raw_cg["fov_mm"]), 2) if raw_cg.get("fov_mm") is not None else None,
+                "zoom": bool(raw_cg.get("zoom", False)),
+                "expand": float(raw_cg.get("expand", 1.0)),
+            }
+
+        item_out: dict[str, Any] = {
             "id": int(cl["cluster_id"]),
             "title": str(cl["title"]),
             "simpleSummary": str(cl.get("clinical_explanation") or cl["title"]),
@@ -234,7 +256,10 @@ def _to_web_pacs_findings(academic: dict[str, Any], raw_result: dict[str, Any]) 
             "preferredWindow": pref_win,
             "fovTruncated": bool(cl.get("fov_truncated")),
             "foci": foci,
-        })
+        }
+        if caliper_geom is not None:
+            item_out["caliperGeom"] = caliper_geom
+        out.append(item_out)
 
     return out
 

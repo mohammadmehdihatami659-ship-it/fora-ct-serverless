@@ -480,11 +480,14 @@ def _cluster_units(units: list[dict[str, Any]], distance_threshold_mm: float = 2
         # Rule 4: Single validated caliper — prefer highest-probability member with a non-empty caliper
         caliper_str = None
         caliper_source_name = None
+        caliper_geom = None
         for m in real_members:
             s = _format_size(m.get("caliper"))
             if s:
                 caliper_str = s
                 caliper_source_name = m["name"]
+                if isinstance(m.get("caliper"), dict) and m["caliper"].get("geom"):
+                    caliper_geom = m["caliper"]["geom"]
                 break
 
         # Rule 3 & 7: Single gallery representative index (FindingLocStore) from highest-probability member with evidence
@@ -522,6 +525,7 @@ def _cluster_units(units: list[dict[str, Any]], distance_threshold_mm: float = 2
             "gallery_evidence_index": gallery_idx,
             "caliper_mm": caliper_str,
             "caliper_source": caliper_source_name,
+            "caliper_geom": caliper_geom,
             "regions": all_regs,
             "suppressed_regions": all_sup,
             "centroid_mm_sra": rep["centroid"],

@@ -273,7 +273,7 @@ def main() -> None:
         ct_pipeline.cleanup_gpu()
         if targets and args.measurements == "on":
             try:
-                from fora.reportgen.measure.lesion_measure import run as lesion_calipers
+                from caliper_geom_export import run_calipers_with_geom as lesion_calipers
 
                 mcfg = config_json["measurements"]["calipers"]
                 groups = json.loads(assets.caliper_groups.read_text())

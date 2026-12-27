@@ -30,8 +30,9 @@ RUN pip install --no-cache-dir \
 # Pre-cache public CADS weights (tasks 551-559) in the image so cold starts avoid re-downloading CADS ($0/mo idle)
 RUN python -c "from cads.utils.libs import setup_nnunet_env, check_or_download_model_weights; setup_nnunet_env('research'); [check_or_download_model_weights(t, 'research') for t in range(551, 560)]"
 
-COPY ct_prepare_pacs.py run_ct_benchmark.py fora_clinical_postprocess.py handler.py /app/
+COPY ct_prepare_pacs.py run_ct_benchmark.py fora_clinical_postprocess.py caliper_geom_export.py handler.py /app/
 
-RUN python -m compileall -q /app/FORA /app/CADS /app/ct_prepare_pacs.py /app/run_ct_benchmark.py /app/fora_clinical_postprocess.py /app/handler.py
+RUN python -m compileall -q /app/FORA /app/CADS /app/ct_prepare_pacs.py /app/run_ct_benchmark.py /app/fora_clinical_postprocess.py /app/caliper_geom_export.py /app/handler.py && \
+    python /app/caliper_geom_export.py --self-test
 
 CMD ["python", "-u", "/app/handler.py"]
