@@ -107,7 +107,13 @@ def ensure_weights() -> float:
 
 
 def _build_semantic_cads_nifti_b64(work: Path) -> str | None:
-    """Pack CADS tasks (551/552/553/555) into a compact uint8 NIfTI-1 .nii.gz matching primary CT series."""
+    """Pack CADS tasks (551-558) into a compact uint8 NIfTI-1 .nii.gz preserving individual abdominal organs.
+
+    Coarse groups (backward-compatible): 1=Lungs, 2=Heart/Vessels, 3=Adrenals/Other Abd, 4=Airway/Esoph,
+    5=Spine/Bones, 6=Brain/Head/Neck.
+    Individual abdominal/pelvic organs: 10=Stomach, 11=Liver, 12=Gallbladder, 13=Spleen, 14=Pancreas,
+    15=Kidneys, 16=Duodenum, 17=Small Bowel, 18=Colon/Rectosigmoid, 19=Urinary Bladder.
+    """
     ct_candidates = sorted((work / "cads_in").glob("series000*.nii*"))
     if not ct_candidates:
         ct_candidates = sorted(work.glob("series000*.nii*"))
@@ -142,20 +148,38 @@ def _build_semantic_cads_nifti_b64(work: Path) -> str | None:
     if m558 is not None:
         sem[m558 > 0] = 6
     if m551 is not None:
-        sem[m551 > 0] = 3
-        sem[np.isin(m551, [7, 8, 9])] = 2
-        sem[np.isin(m551, [13, 14, 15, 16, 17])] = 1
+        sem[np.isin(m551, [11, 12])] = 3  # adrenals / other abdominal
+        sem[np.isin(m551, [7, 8, 9])] = 2  # aorta, IVC, portal/splenic vein
+        sem[np.isin(m551, [13, 14, 15, 16, 17])] = 1  # lung lobes
     if m553 is not None:
-        sem[np.isin(m553, [1, 2])] = 4
-        sem[np.isin(m553, [3, 4, 5, 6, 7, 8])] = 2
-        sem[m553 == 9] = 6
+        sem[np.isin(m553, [1, 2])] = 4  # esophagus, trachea
+        sem[np.isin(m553, [3, 4, 5, 6, 7, 8])] = 2  # heart chambers, pulmonary artery
+        sem[m553 == 9] = 6  # brain
+
+    # Individual abdominal & pelvic organs (overwrite coarse groups so Stomach etc. stay exact!)
+    if m556 is not None:
+        sem[np.isin(m556, [5, 6])] = 18  # sigmoid, rectum
+    if m553 is not None:
+        sem[m553 == 14] = 17  # small_bowel
+        sem[m553 == 15] = 16  # duodenum
+        sem[m553 == 16] = 18  # colon
+        sem[m553 == 17] = 19  # urinary_bladder
+    if m551 is not None:
+        sem[m551 == 1] = 13  # spleen
+        sem[np.isin(m551, [2, 3])] = 15  # kidney_right, kidney_left
+        sem[m551 == 4] = 12  # gallbladder
+        sem[m551 == 5] = 11  # liver
+        sem[m551 == 6] = 10  # stomach
+        sem[m551 == 10] = 14  # pancreas
 
     out_nii = nib.Nifti1Image(sem, ct_nii.affine)
     tmp_path = work / "cads_semantic.nii.gz"
-    with gzip.open(tmp_path, "wb", compresslevel=1) as gzf:
+    with gzip.open(tmp_path, "wb", compresslevel=6) as gzf:
         gzf.write(out_nii.to_bytes())
-    return base64.b64encode(tmp_path.read_bytes()).decode("ascii")
-
+    raw = tmp_path.read_bytes()
+    b64 = base64.b64encode(raw).decode("ascii")
+    print(f"[mask] Packed per-organ CADS mask: {len(raw)/1024:.1f} KiB gz ({len(b64)/1024:.1f} KiB b64), uniq={sorted(int(v) for v in np.unique(sem))}")
+    return b64
 
 def _to_web_pacs_findings(academic: dict[str, Any], raw_result: dict[str, Any]) -> list[dict[str, Any]]:
     """Convert academic clinical clusters + FORA evidence into Web PACS ClinicalFinding[] schema."""
